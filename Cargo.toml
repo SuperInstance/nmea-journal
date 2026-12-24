@@ -1,0 +1,23 @@
+[package]
+name = "nmea-journal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Single-writer append-only JSONL journal with crash recovery (seq is truth), plus a hand-rolled, checksum-verified NMEA 0183 parser for GGA, DBT, DPT, MWV and XDR."
+license = "MIT"
+repository = "https://github.com/SuperInstance/nmea-journal"
+documentation = "https://docs.rs/nmea-journal"
+readme = "README.md"
+keywords = ["nmea", "nmea0183", "journal", "jsonl", "marine"]
+categories = ["parser-implementations", "database-implementations"]
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+
+[profile.release]
+lto = true
+
+[[example]]
+name = "validate"
+path = "examples/validate.rs"
