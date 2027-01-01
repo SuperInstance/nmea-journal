@@ -31,9 +31,26 @@ transducer), DPT (depth), MWV (wind), XDR (typed transducer readings).
 ```rust
 use nmea_journal::nmea::{self, Sentence};
 
-let s = nmea::parse("$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47")?;
-match s {
-    Sentence::Gga(g) => println!("lat={} lon={}", g.latitude?, g.longitude?),
-    _ => {}
+fn main() -> Result<(), nmea::NmeaError> {
+    let s = nmea::parse("$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47")?;
+    if let Sentence::Gga(g) = s {
+        println!("lat={:?} lon={:?}", g.latitude, g.longitude);
+    }
+    Ok(())
 }
 ```
+
+## Install
+
+```toml
+[dependencies]
+nmea-journal = "0.2"
+```
+
+## Version history
+
+See CHANGELOG.md, and see crates.io for releases.
+
+## License
+
+MIT

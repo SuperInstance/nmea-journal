@@ -1,6 +1,6 @@
 [package]
 name = "nmea-journal"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.70"
 description = "Single-writer append-only JSONL journal with crash recovery (seq is truth), plus a hand-rolled, checksum-verified NMEA 0183 parser for GGA, DBT, DPT, MWV and XDR."
@@ -13,7 +13,7 @@ categories = ["parser-implementations", "database-implementations"]
 
 [dependencies]
 serde = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [profile.release]
 lto = true

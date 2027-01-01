@@ -8,7 +8,7 @@ use nmea_journal::journal;
 use nmea_journal::nmea::{self, Sentence};
 
 fn main() {
-    println!("nmea-journal v0.1.0 — real-work validation\n");
+    println!("nmea-journal validation\n");
 
     // ── 1. NMEA parsing ────────────────────────────────────────────────
     println!("1. NMEA 0183 sentence parsing");
@@ -18,7 +18,7 @@ fn main() {
         "SDDBT,30.2,f,9.2,M,5.0,F",
         "SDDPT,9.2,0.5",
         "WIMWV,214.0,R,12.0,N,A",
-        "IIXDR,1500.0,R,ENGINE_RPM,R,80.0,C,COOLANT_TEMP,T",
+        "IIXDR,T,1500.0,R,ENGINE_RPM,C,80.0,C,COOLANT_TEMP",
     ];
 
     let mut parsed_count = 0;
@@ -165,5 +165,4 @@ fn main() {
     println!("  - crash recovery: torn tail truncated, 0 data loss");
     println!("  - byte-exact replay: replay == file");
     println!("  - seq monotonicity: contiguous after recovery");
-    println!("  - this is production-grade maritime data infrastructure");
 }

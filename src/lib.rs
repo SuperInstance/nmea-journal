@@ -14,7 +14,7 @@
 //!   healed by truncation on the writer's next startup. Readers simply stop
 //!   at a torn tail.
 //! - Anything other than a torn tail — a seq gap, a bad complete line —
-//!   is [`JournalError::Corrupt`]: the writer refuses to continue rather
+//!   is [`journal::JournalError::Corrupt`]: the writer refuses to continue rather
 //!   than silently destroy data.
 //!
 //! ## NMEA parser

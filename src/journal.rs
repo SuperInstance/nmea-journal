@@ -18,11 +18,12 @@
 //!
 //! # Canonical form
 //!
-//! [`dump_event`] serializes with sorted keys and compact separators —
-//! byte-identical to Python's
-//! `json.dumps(ev, sort_keys=True, separators=(",", ":")) + "\n"`. Replaying
-//! a journal and re-dumping every event reproduces the file byte-for-byte
-//! (see `tests/byte_exact.rs`).
+//! [`dump_event`] serializes with sorted keys and compact separators (sorted
+//! unless another crate in the build turns on serde_json's `preserve_order`).
+//! Replaying a journal written by this crate and re-dumping every event
+//! reproduces the file byte-for-byte. It is close to, but not the same bytes
+//! as, Python's `json.dumps`, which escapes non-ASCII text and writes some
+//! numbers differently.
 
 use std::error::Error;
 use std::fmt;
@@ -88,8 +89,7 @@ fn io_err(path: &Path, e: io::Error) -> JournalError {
 }
 
 /// Canonical serialization of one event: JSON with sorted keys, compact
-/// separators (`","` / `":"`), trailing `\n`. Byte-identical to Python's
-/// `json.dumps(ev, sort_keys=True, separators=(",", ":")) + "\n"`.
+/// separators (`","` / `":"`), trailing `\n`.
 ///
 /// Serializing a [`serde_json::Value`] cannot fail (JSON value trees always
 /// map back to valid JSON), hence no `Result`.
@@ -165,7 +165,8 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                 break;
             }
             Some(v) => match v.as_u64() {
-                Some(s) if last_seq.map_or(true, |l| s == l + 1) => {
+                // From 0, so lost leading lines are a gap too.
+                Some(s) if s == n && s < u64::MAX => {
                     last_seq = Some(s);
                     n += 1;
                     cur += line.len() as u64;
@@ -337,7 +338,8 @@ pub fn recover(path: &Path) -> Result<Recovery> {
     })
 }
 
-/// The single writer. Exactly one live `Writer` per journal, ever.
+/// The single writer. Keep exactly one live `Writer` per journal: this is
+/// your part of the contract, no lock enforces it.
 ///
 /// [`Writer::open`] runs [`recover`]: a torn tail from a killed process is
 /// healed, and real corruption is refused. The writer then stamps a
@@ -353,6 +355,7 @@ pub struct Writer {
     path: PathBuf,
     next_seq: u64,
     fsync: bool,
+    failed: bool,
 }
 
 impl Writer {
@@ -381,6 +384,7 @@ impl Writer {
             path: path.to_path_buf(),
             next_seq: rec.scan.last_seq.map_or(0, |l| l + 1),
             fsync,
+            failed: false,
         })
     }
 
@@ -410,14 +414,40 @@ impl Writer {
     ///
     /// The monotonic-seq invariant makes this the only way to write: the
     /// journal cannot develop a seq gap through this API.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an event that could not be read back (nested too
+    /// deeply); nothing is written. After a failed write or sync the file may
+    /// end in part of a line, so this writer refuses further appends: open a
+    /// new one, which heals the tail.
     pub fn append(&mut self, event: &Map<String, Value>) -> io::Result<u64> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "an earlier write failed; reopen the journal",
+            ));
+        }
         let mut ev = event.clone();
         ev.insert("seq".to_string(), Value::from(self.next_seq));
         let bytes = dump_event(&Value::Object(ev));
-        self.file.write_all(&bytes)?;
-        self.file.flush()?;
-        if self.fsync {
-            self.file.sync_all()?;
+        if let Err(e) = serde_json::from_slice::<Value>(&bytes) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+        }
+        let written = self
+            .file
+            .write_all(&bytes)
+            .and_then(|()| self.file.flush())
+            .and_then(|()| {
+                if self.fsync {
+                    self.file.sync_all()
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(e) = written {
+            self.failed = true;
+            return Err(e);
         }
         let assigned = self.next_seq;
         self.next_seq += 1;
@@ -433,5 +463,23 @@ impl Writer {
     /// Force the file to stable storage now.
     pub fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_append_after_a_failed_write() {
+        let path = std::env::temp_dir().join(format!("nmea-journal-failed-{}", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let mut w = Writer::open(&path).unwrap();
+        // A read-only handle makes the write fail.
+        let good = std::mem::replace(&mut w.file, File::open(&path).unwrap());
+        assert!(w.append(&Map::new()).is_err());
+        w.file = good;
+        assert!(w.append(&Map::new()).is_err());
+        std::fs::remove_file(&path).ok();
     }
 }

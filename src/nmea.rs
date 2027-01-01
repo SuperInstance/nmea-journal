@@ -60,6 +60,13 @@ pub enum NmeaError {
     },
     /// A required field is empty or missing.
     MissingField(usize),
+    /// A field holds something that is not allowed there.
+    BadField {
+        /// The field index (0 = first field after sentence type).
+        field: usize,
+        /// The offending text.
+        text: String,
+    },
 }
 
 impl fmt::Display for NmeaError {
@@ -79,6 +86,9 @@ impl fmt::Display for NmeaError {
                 write!(f, "field {field}: not a number: {text:?}")
             }
             NmeaError::MissingField(i) => write!(f, "missing required field {i}"),
+            NmeaError::BadField { field, text } => {
+                write!(f, "field {field}: not allowed: {text:?}")
+            }
         }
     }
 }
@@ -203,20 +213,20 @@ pub struct Mwv {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Xdr {
     /// Individual transducer readings. Each group of four fields is one
-    /// reading: value, unit, name, type.
+    /// reading: type, value, unit, name.
     pub readings: Vec<XdrReading>,
 }
 
 /// One transducer reading within an XDR sentence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct XdrReading {
-    /// The measured value.
-    pub value: f64,
+    /// The measured value, `None` if the transducer sent none.
+    pub value: Option<f64>,
     /// Unit of measure (e.g. "C" = Celsius, "R" = RPM, "P" = percent).
     pub unit: String,
     /// Transducer name (e.g. "ENGINE_RPM", "COOLANT_TEMP").
     pub name: String,
-    /// Transducer type code (e.g. "T" = temperature, "R" = angular rate).
+    /// Transducer type code (e.g. "C" = temperature, "T" = tachometer).
     pub transducer_type: String,
 }
 
@@ -251,6 +261,9 @@ pub fn parse(line: &str) -> Result<Sentence> {
     let body = &body_and_check[..star_pos];
     let check_str = &body_and_check[star_pos + 1..];
 
+    if check_str.len() != 2 || !check_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(NmeaError::BadChecksumFormat);
+    }
     let found = u8::from_str_radix(check_str, 16).map_err(|_| NmeaError::BadChecksumFormat)?;
     let expected = checksum(body);
     if found != expected {
@@ -264,13 +277,15 @@ pub fn parse(line: &str) -> Result<Sentence> {
 /// Also useful for testing with known-good bodies.
 pub fn parse_body(body: &str) -> Result<Sentence> {
     let fields: Vec<&str> = body.split(',').collect();
-    let sentence_id = fields.first().ok_or(NmeaError::MissingField(0))?;
-    // Sentence type = last 3 chars of the ID (strip talker prefix).
-    let stype = if sentence_id.len() >= 3 {
-        &sentence_id[sentence_id.len() - 3..]
-    } else {
+    let sentence_id = fields.first().copied().unwrap_or_default();
+    // Two characters of talker, three of type. `P...` is proprietary.
+    let standard = sentence_id.len() == 5
+        && sentence_id.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !sentence_id.starts_with('P');
+    if !standard {
         return Err(NmeaError::UnsupportedSentenceType(sentence_id.to_string()));
-    };
+    }
+    let stype = &sentence_id[2..];
 
     match stype {
         "GGA" => Ok(Sentence::Gga(parse_gga(&fields)?)),
@@ -287,41 +302,75 @@ pub fn parse_body(body: &str) -> Result<Sentence> {
 // Per-type parsers
 // ---------------------------------------------------------------------------
 
+fn bad_number(i: usize, s: &str) -> NmeaError {
+    NmeaError::BadNumber {
+        field: i - 1,
+        text: s.to_string(),
+    }
+}
+
+fn bad_field(i: usize, s: &str) -> NmeaError {
+    NmeaError::BadField {
+        field: i - 1,
+        text: s.to_string(),
+    }
+}
+
+/// A finite number, or `None` if the field is empty or absent.
 fn num(fields: &[&str], i: usize) -> Result<Option<f64>> {
     match fields.get(i) {
         None | Some(&"") => Ok(None),
-        Some(&s) => s
-            .parse::<f64>()
-            .map(Some)
-            .map_err(|_| NmeaError::BadNumber {
-                field: i - 1,
-                text: s.to_string(),
-            }),
+        Some(&s) => match s.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(Some(v)),
+            _ => Err(bad_number(i, s)),
+        },
     }
 }
 
-fn uint(fields: &[&str], i: usize) -> Result<Option<u32>> {
+fn uint<T: std::str::FromStr>(fields: &[&str], i: usize) -> Result<Option<T>> {
     match fields.get(i) {
         None | Some(&"") => Ok(None),
-        Some(&s) => s
-            .parse::<u32>()
-            .map(Some)
-            .map_err(|_| NmeaError::BadNumber {
-                field: i - 1,
-                text: s.to_string(),
-            }),
+        Some(&s) => s.parse::<T>().map(Some).map_err(|_| bad_number(i, s)),
     }
 }
 
-/// Convert NMEA ddmm.mmmm to decimal degrees.
-fn dm_to_deg(dm: f64, hemi: &str) -> f64 {
+/// A one-character flag.
+fn flag(fields: &[&str], i: usize) -> Result<Option<char>> {
+    match fields.get(i) {
+        None | Some(&"") => Ok(None),
+        Some(&s) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Ok(Some(c)),
+                _ => Err(bad_field(i, s)),
+            }
+        }
+    }
+}
+
+/// NMEA (d)ddmm.mmmm in field `i`, hemisphere in field `i + 1`, to decimal
+/// degrees.
+fn coordinate(
+    fields: &[&str],
+    i: usize,
+    positive: &str,
+    negative: &str,
+    limit: f64,
+) -> Result<Option<f64>> {
+    let Some(dm) = num(fields, i)? else {
+        return Ok(None);
+    };
     let deg = (dm / 100.0).trunc();
     let minutes = dm - deg * 100.0;
     let dec = deg + minutes / 60.0;
-    if hemi == "S" || hemi == "W" {
-        -dec
-    } else {
-        dec
+    if !(dm >= 0.0 && minutes < 60.0 && dec <= limit) {
+        return Err(bad_field(i, fields[i]));
+    }
+    match fields.get(i + 1) {
+        Some(&h) if h == positive => Ok(Some(dec)),
+        Some(&h) if h == negative => Ok(Some(-dec)),
+        Some(&h) if !h.is_empty() => Err(bad_field(i + 1, h)),
+        _ => Err(NmeaError::MissingField(i)),
     }
 }
 
@@ -336,20 +385,9 @@ fn parse_gga(fields: &[&str]) -> Result<Gga> {
         .get(1)
         .filter(|s| !s.is_empty())
         .map(|s| (*s).to_string());
-    let lat_raw = num(fields, 2)?;
-    let lat_hemi = fields.get(3).copied().unwrap_or("N");
-    let lon_raw = num(fields, 4)?;
-    let lon_hemi = fields.get(5).copied().unwrap_or("E");
-    let latitude = lat_raw.map(|v| dm_to_deg(v, lat_hemi));
-    let longitude = lon_raw.map(|v| dm_to_deg(v, lon_hemi));
-
-    let quality = match fields.get(6) {
-        None | Some(&"") => None,
-        Some(&s) => Some(s.parse::<u8>().map_err(|_| NmeaError::BadNumber {
-            field: 5,
-            text: s.to_string(),
-        })?),
-    };
+    let latitude = coordinate(fields, 2, "N", "S", 90.0)?;
+    let longitude = coordinate(fields, 4, "E", "W", 180.0)?;
+    let quality = uint(fields, 6)?;
     let num_satellites = uint(fields, 7)?;
     let hdop = num(fields, 8)?;
     let altitude_m = num(fields, 9)?;
@@ -368,28 +406,13 @@ fn parse_gga(fields: &[&str]) -> Result<Gga> {
 }
 
 fn parse_gsa(fields: &[&str]) -> Result<Gsa> {
-    let mode_2 = fields
-        .get(1)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.chars().next());
-    let fix_type = match fields.get(2) {
-        None | Some(&"") => None,
-        Some(&s) => Some(s.parse::<u8>().map_err(|_| NmeaError::BadNumber {
-            field: 1,
-            text: s.to_string(),
-        })?),
-    };
+    let mode_2 = flag(fields, 1)?;
+    let fix_type = uint(fields, 2)?;
     // fields[3..=14] = up to 12 satellite PRNs
-    let satellite_prns: Vec<u8> = fields
-        .get(3..=14)
-        .map(|slice| {
-            slice
-                .iter()
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse::<u8>().ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut satellite_prns = Vec::new();
+    for i in 3..=14 {
+        satellite_prns.extend(uint::<u8>(fields, i)?);
+    }
     let pdop = num(fields, 15)?;
     let hdop = num(fields, 16)?;
     let vdop = num(fields, 17)?;
@@ -424,19 +447,10 @@ fn parse_dpt(fields: &[&str]) -> Result<Dpt> {
 fn parse_mwv(fields: &[&str]) -> Result<Mwv> {
     // $WIMWV,angle,R,speed,N,A
     let angle_deg = num(fields, 1)?;
-    let reference = fields
-        .get(2)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.chars().next());
+    let reference = flag(fields, 2)?;
     let speed = num(fields, 3)?;
-    let speed_units = fields
-        .get(4)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.chars().next());
-    let status = fields
-        .get(5)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.chars().next());
+    let speed_units = flag(fields, 4)?;
+    let status = flag(fields, 5)?;
 
     Ok(Mwv {
         angle_deg,
@@ -448,26 +462,20 @@ fn parse_mwv(fields: &[&str]) -> Result<Mwv> {
 }
 
 fn parse_xdr(fields: &[&str]) -> Result<Xdr> {
-    // $IIXDR,value,unit,name,type[, value,unit,name,type ...]
-    // Groups of 4 fields starting at index 1.
+    // $IIXDR,type,value,unit,name[, type,value,unit,name ...]
+    let groups = fields[1..].chunks(4);
     let mut readings = Vec::new();
-    let mut i = 1;
-    while i + 3 < fields.len() {
-        if fields[i].is_empty() {
-            i += 4;
-            continue;
-        }
-        let value = fields[i].parse::<f64>().map_err(|_| NmeaError::BadNumber {
-            field: i - 1,
-            text: fields[i].to_string(),
-        })?;
+    for (g, group) in groups.enumerate() {
+        let [kind, _, unit, name] = group else {
+            // A reading cut short is an error, not something to drop.
+            return Err(NmeaError::MissingField(fields.len() - 1));
+        };
         readings.push(XdrReading {
-            value,
-            unit: fields[i + 1].to_string(),
-            name: fields[i + 2].to_string(),
-            transducer_type: fields[i + 3].to_string(),
+            transducer_type: kind.to_string(),
+            value: num(fields, 4 * g + 2)?,
+            unit: unit.to_string(),
+            name: name.to_string(),
         });
-        i += 4;
     }
     Ok(Xdr { readings })
 }
@@ -605,15 +613,15 @@ mod tests {
 
     #[test]
     fn xdr_engine_readings() {
-        let body = "IIXDR,1500.0,R,ENGINE_RPM,R,80.0,C,COOLANT_TEMP,T";
+        let body = "IIXDR,T,1500.0,R,ENGINE_RPM,C,80.0,C,COOLANT_TEMP";
         let s = parse(&build_sentence(body)).unwrap();
         match s {
             Sentence::Xdr(x) => {
                 assert_eq!(x.readings.len(), 2);
-                assert!((x.readings[0].value - 1500.0).abs() < 1e-9);
+                assert!((x.readings[0].value.unwrap() - 1500.0).abs() < 1e-9);
                 assert_eq!(x.readings[0].unit, "R");
                 assert_eq!(x.readings[0].name, "ENGINE_RPM");
-                assert!((x.readings[1].value - 80.0).abs() < 1e-9);
+                assert!((x.readings[1].value.unwrap() - 80.0).abs() < 1e-9);
                 assert_eq!(x.readings[1].unit, "C");
                 assert_eq!(x.readings[1].name, "COOLANT_TEMP");
             }
